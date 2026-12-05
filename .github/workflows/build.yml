@@ -1,1 +1,91 @@
+name: Build Luna APK
 
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "*.zip"
+      - ".github/workflows/build.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cari proyek (baca file zip otomatis)
+        id: proj
+        run: |
+          set -e
+          ZIP=$(ls -t ./*.zip 2>/dev/null | head -n 1 || true)
+          if [ -n "$ZIP" ]; then
+            echo "Memakai zip: $ZIP"
+            rm -rf _src && mkdir _src
+            unzip -q "$ZIP" -d _src
+            SETTINGS=$(find _src -name "settings.gradle*" | head -n 1)
+          else
+            echo "Tidak ada zip, memakai isi repo"
+            SETTINGS=$(find . -maxdepth 2 -name "settings.gradle*" | head -n 1)
+          fi
+          [ -n "$SETTINGS" ] || { echo "settings.gradle tidak ditemukan"; exit 1; }
+          DIR=$(cd "$(dirname "$SETTINGS")" && pwd)
+          echo "Folder proyek: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Terima lisensi Android SDK
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Build release (belum ditandatangani)
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Tanda tangan APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -e
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          UNSIGNED=$(find "${{ steps.proj.outputs.dir }}/app/build/outputs/apk/release" -name "*.apk" | head -n 1)
+          [ -n "$UNSIGNED" ] || { echo "APK hasil build tidak ditemukan"; exit 1; }
+          mkdir -p out
+          "$BT/zipalign" -f -p 4 "$UNSIGNED" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign \
+            --ks "$RUNNER_TEMP/release.jks" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD \
+            --key-pass env:KEY_PASSWORD \
+            --out out/Luna.apk "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" verify --verbose out/Luna.apk
+          rm -f "$RUNNER_TEMP/release.jks"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Luna-apk
+          path: out/Luna.apk
+
+      - name: Buat Release (APK bisa diunduh langsung dari HP)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Luna build ${{ github.run_number }}
+          files: out/Luna.apk
